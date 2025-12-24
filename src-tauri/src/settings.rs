@@ -5,6 +5,7 @@ use std::sync::{OnceLock, RwLock};
 
 use crate::app_config::AppType;
 use crate::error::AppError;
+use crate::sync::SyncSettings;
 
 /// 自定义端点配置（历史兼容，实际存储在 provider.meta.custom_endpoints）
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,6 +59,9 @@ pub struct AppSettings {
     /// 当前 Gemini 供应商 ID（本地存储，优先于数据库 is_current）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_provider_gemini: Option<String>,
+    /// 状态同步配置（设备级，可选）
+    #[serde(default)]
+    pub sync: SyncSettings,
 }
 
 fn default_show_in_tray() -> bool {
@@ -87,6 +91,7 @@ impl Default for AppSettings {
             current_provider_claude: None,
             current_provider_codex: None,
             current_provider_gemini: None,
+            sync: SyncSettings::default(),
         }
     }
 }

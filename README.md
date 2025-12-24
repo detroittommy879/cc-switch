@@ -315,6 +315,52 @@ Download the latest `CC-Switch-v{version}-Linux.deb` package or `CC-Switch-v{ver
 - Frontend: 4-stage refactoring (test infra → hooks → components → cleanup)
 - Testing: 100% hooks coverage + integration tests (vitest + MSW)
 
+## Syncing State Across Machines
+
+- **Optional + Backward Compatible**: Sync is disabled by default. The app keeps working exactly as before when `sync.enabled` is `false`.
+- **Storage Format**: Internal storage remains a single SQLite file (`~/.cc-switch/cc-switch.db`). Sync can operate on the raw file or a text SQL dump (safer for Git).
+- **Backends**:
+  - **noop/local** (default): does nothing.
+  - **GitHub**: uses a user-specified repo/branch/path. Prefers SQL dump mode to avoid binary diffs. Auth via `GITHUB_TOKEN` (env) or config.
+  - **SSH/SFTP**: uploads/downloads via SFTP using an in-memory private key (no key written to disk).
+  - **Generic HTTP**: simple GET/PUT with optional `Authorization` header.
+- **Sync modes**:
+  - `raw` — sync the SQLite file directly (default for SSH/HTTP).
+  - `dump` — sync the SQL export (`.dump`); preferred for GitHub to reduce merge pain.
+- **Configuration (device-level `~/.cc-switch/settings.json`)**:
+
+```jsonc
+{
+  "sync": {
+    "enabled": true,
+    "provider": "github", // github | ssh | http | none
+    "mode": "dump",       // raw | dump (GitHub defaults to dump if omitted)
+    "github": {
+      "repo": "user/cc-switch-sync",
+      "branch": "main",
+      "path": "state/cc-switch.sql",
+      "token_env": "GITHUB_TOKEN"
+    },
+    "ssh": {
+      "host": "example.com",
+      "username": "me",
+      "path": "/data/cc-switch.db",
+      "private_key_env": "CC_SWITCH_SSH_KEY"
+    },
+    "http": {
+      "download_url": "https://api.example.com/state",
+      "upload_url": "https://api.example.com/state",
+      "auth_header_env": "CC_SWITCH_HTTP_AUTH"
+    }
+  }
+}
+```
+
+- **Usage notes**:
+  - Sync pulls on startup and pushes on graceful shutdown. Failures are logged as warnings and never crash the app.
+  - Secrets are read from env vars when possible and never logged.
+  - For Git-based sync, prefer `mode: "dump"` to avoid binary conflicts.
+
 ## Development
 
 ### Environment Requirements
