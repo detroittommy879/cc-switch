@@ -246,7 +246,7 @@ pub fn run() {
                 crate::sync::init_global_manager(settings.sync.clone())
             };
             if let Err(e) = tauri::async_runtime::block_on(sync_manager.pull_startup()) {
-                log::warn!("同步拉取失败（已跳过，不影响启动）: {e}");
+                log::warn!("Sync pull failed (skipping, app continues): {e}");
             }
 
             // 初始化数据库
@@ -823,7 +823,7 @@ pub fn run() {
 pub async fn cleanup_before_exit(app_handle: &tauri::AppHandle) {
     if let Some(manager) = crate::sync::global_manager() {
         if let Err(e) = manager.push_on_shutdown().await {
-            log::warn!("退出前同步失败: {e}");
+            log::warn!("Sync push before exit failed: {e}");
         }
     }
 

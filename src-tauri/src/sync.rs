@@ -18,19 +18,19 @@ use crate::error::AppError;
 
 static GLOBAL_MANAGER: OnceLock<Arc<SyncManager>> = OnceLock::new();
 
-/// 全局同步管理器访问
+/// Access the global sync manager instance
 pub fn global_manager() -> Option<Arc<SyncManager>> {
     GLOBAL_MANAGER.get().cloned()
 }
 
-/// 初始化全局同步管理器（若已存在则复用）
+/// Initialize the global sync manager (reuses existing instance if present)
 pub fn init_global_manager(settings: SyncSettings) -> Arc<SyncManager> {
     GLOBAL_MANAGER
         .get_or_init(|| Arc::new(SyncManager::new(settings)))
         .clone()
 }
 
-/// 绑定数据库实例，供导出 SQL dump 使用
+/// Attach a database handle so SQL dumps can use a live snapshot
 pub fn attach_database(db: Arc<Database>) {
     if let Some(manager) = global_manager() {
         manager.attach_database(db);
@@ -100,7 +100,7 @@ pub struct HttpSyncConfig {
     pub auth_header_env: Option<String>,
 }
 
-/// 设备级同步设置（保存在 ~/.cc-switch/settings.json）
+/// Device-level sync settings (stored in ~/.cc-switch/settings.json)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncSettings {
@@ -108,7 +108,7 @@ pub struct SyncSettings {
     pub enabled: bool,
     #[serde(default = "default_provider")]
     pub provider: SyncProviderKind,
-    /// 未指定时：Github 默认 dump 模式，其余 raw。
+    /// When omitted: GitHub defaults to dump mode, other providers default to raw.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<SyncMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -210,7 +210,13 @@ impl SyncManager {
             return Ok(());
         }
 
-        self.provider.init().await.unwrap_or(());
+        if let Err(err) = self.provider.init().await {
+            log::warn!(
+                "Sync provider init failed ({}): {}",
+                self.provider.name(),
+                err
+            );
+        }
 
         match self.provider.pull(self.effective_mode()).await {
             Ok(Some(bytes)) => {
@@ -277,7 +283,7 @@ impl SyncManager {
             }
         }
 
-        // 回落：直接从数据库文件导出
+        // Fallback: export directly from the on-disk database
         let conn =
             Connection::open(&self.db_path).map_err(|e| AppError::Database(e.to_string()))?;
         Database::dump_sql(&conn)
@@ -301,7 +307,7 @@ impl SyncManager {
         let parent = self
             .db_path
             .parent()
-            .ok_or_else(|| AppError::Config("无效的数据库路径".to_string()))?;
+            .ok_or_else(|| AppError::Config("Invalid database path".to_string()))?;
         fs::create_dir_all(parent).map_err(|e| AppError::io(parent, e))?;
 
         let tmp = NamedTempFile::new_in(parent).map_err(|e| AppError::io(parent, e))?;
@@ -310,7 +316,7 @@ impl SyncManager {
             let conn =
                 Connection::open(&tmp_path).map_err(|e| AppError::Database(e.to_string()))?;
             conn.execute_batch(dump)
-                .map_err(|e| AppError::Database(format!("导入 SQL dump 失败: {e}")))?;
+                .map_err(|e| AppError::Database(format!("Failed to import SQL dump: {e}")))?;
         }
 
         let data = fs::read(&tmp_path).map_err(|e| AppError::io(&tmp_path, e))?;
@@ -517,7 +523,7 @@ impl SyncProvider for GithubSyncProvider {
 
         let mut sha_to_use = self.fetch_remote_sha(path).await?;
         if let Ok(last) = self.last_sha.lock().await {
-            if sha_to_use.is_some() && sha_to_use != *last {
+            if matches!(sha_to_use.as_ref(), Some(current) if Some(current) != last.as_ref()) {
                 log::warn!("GitHub remote has changed since last pull; applying last-write-wins.");
             }
         }
