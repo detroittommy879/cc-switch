@@ -18,6 +18,12 @@ use crate::error::AppError;
 
 static GLOBAL_MANAGER: OnceLock<Arc<SyncManager>> = OnceLock::new();
 
+const DEFAULT_GITHUB_BRANCH: &str = "main";
+const DEFAULT_GITHUB_RAW_PATH: &str = "state/cc-switch.db";
+const DEFAULT_GITHUB_DUMP_PATH: &str = "state/cc-switch.sql";
+const DEFAULT_SSH_RAW_PATH: &str = ".cc-switch/cc-switch.db";
+const DEFAULT_SSH_DUMP_PATH: &str = ".cc-switch/cc-switch.sql";
+
 /// Access the global sync manager instance
 pub fn global_manager() -> Option<Arc<SyncManager>> {
     GLOBAL_MANAGER.get().cloned()
@@ -60,6 +66,7 @@ pub struct GithubSyncConfig {
     pub repo: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
+    /// Remote path reused for both raw and dump modes (defaults differ per mode)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -75,6 +82,7 @@ pub struct SshSyncConfig {
     pub host: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
+    /// Remote path reused for both raw and dump modes (defaults differ per mode)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -361,7 +369,10 @@ impl GithubSyncProvider {
         let client = Client::builder()
             .user_agent("cc-switch-sync")
             .build()
-            .unwrap_or_else(|_| Client::new());
+            .unwrap_or_else(|e| {
+                log::warn!("Falling back to default GitHub client: {e}");
+                Client::new()
+            });
 
         let token = cfg
             .token
@@ -370,15 +381,17 @@ impl GithubSyncProvider {
             .or_else(|| std::env::var("GITHUB_TOKEN").ok());
 
         let repo = cfg.repo.clone();
-        let branch = cfg.branch.unwrap_or_else(|| "main".to_string());
+        let branch = cfg
+            .branch
+            .unwrap_or_else(|| DEFAULT_GITHUB_BRANCH.to_string());
         let path_raw = cfg
             .path
             .clone()
-            .unwrap_or_else(|| "state/cc-switch.db".to_string());
+            .unwrap_or_else(|| DEFAULT_GITHUB_RAW_PATH.to_string());
         let path_dump = cfg
             .path
             .clone()
-            .unwrap_or_else(|| "state/cc-switch.sql".to_string());
+            .unwrap_or_else(|| DEFAULT_GITHUB_DUMP_PATH.to_string());
 
         Self {
             client,
@@ -404,6 +417,10 @@ impl GithubSyncProvider {
         } else {
             req
         }
+    }
+
+    fn remote_diverged(current: &Option<String>, last: &Option<String>) -> bool {
+        matches!(current.as_ref(), Some(cur) if Some(cur) != last.as_ref())
     }
 
     async fn fetch_remote_sha(&self, path: &str) -> Result<Option<String>, AppError> {
@@ -452,7 +469,6 @@ struct GithubPutRequest<'a> {
     branch: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     sha: Option<String>,
-    path: &'a str,
 }
 
 #[async_trait]
@@ -523,7 +539,7 @@ impl SyncProvider for GithubSyncProvider {
 
         let mut sha_to_use = self.fetch_remote_sha(path).await?;
         if let Ok(last) = self.last_sha.lock().await {
-            if matches!(sha_to_use.as_ref(), Some(current) if Some(current) != last.as_ref()) {
+            if Self::remote_diverged(&sha_to_use, &last) {
                 log::warn!("GitHub remote has changed since last pull; applying last-write-wins.");
             }
         }
@@ -533,7 +549,6 @@ impl SyncProvider for GithubSyncProvider {
             content: encoded,
             branch: &self.branch,
             sha: sha_to_use.take(),
-            path,
         };
 
         let resp = self
@@ -549,11 +564,17 @@ impl SyncProvider for GithubSyncProvider {
             )));
         }
 
-        let updated: GithubContentResponse = resp.json().await.unwrap_or(GithubContentResponse {
-            content: None,
-            encoding: None,
-            sha: None,
-        });
+        let updated: GithubContentResponse = match resp.json().await {
+            Ok(body) => body,
+            Err(e) => {
+                log::warn!("GitHub push response parse failed: {e}");
+                GithubContentResponse {
+                    content: None,
+                    encoding: None,
+                    sha: None,
+                }
+            }
+        };
         if let Some(sha) = updated.sha {
             if let Ok(mut guard) = self.last_sha.lock().await {
                 *guard = Some(sha);
@@ -582,16 +603,19 @@ struct SshSyncProvider {
     passphrase: Option<String>,
 }
 
+// ssh2 error code indicating a missing file during SFTP operations
+const SSH_NO_SUCH_FILE: i32 = -31;
+
 impl SshSyncProvider {
     fn new(cfg: SshSyncConfig) -> Self {
         let path_raw = cfg
             .path
             .clone()
-            .unwrap_or_else(|| "/tmp/cc-switch.db".to_string());
+            .unwrap_or_else(|| DEFAULT_SSH_RAW_PATH.to_string());
         let path_dump = cfg
             .path
             .clone()
-            .unwrap_or_else(|| "/tmp/cc-switch.sql".to_string());
+            .unwrap_or_else(|| DEFAULT_SSH_DUMP_PATH.to_string());
         let private_key = cfg.private_key.clone().or_else(|| {
             cfg.private_key_env
                 .as_deref()
@@ -627,49 +651,52 @@ impl SyncProvider for SshSyncProvider {
         let passphrase = self.passphrase.clone();
         let port = self.port;
 
-        let result = tokio::task::spawn_blocking(move || -> Result<Option<Vec<u8>>, AppError> {
-            let host =
-                host.ok_or_else(|| AppError::Config("SSH host not configured".to_string()))?;
-            let username = username
-                .ok_or_else(|| AppError::Config("SSH username not configured".to_string()))?;
-            let key = key.ok_or_else(|| AppError::Config("SSH key not configured".to_string()))?;
+        let join_result =
+            tokio::task::spawn_blocking(move || -> Result<Option<Vec<u8>>, AppError> {
+                let host =
+                    host.ok_or_else(|| AppError::Config("SSH host not configured".to_string()))?;
+                let username = username
+                    .ok_or_else(|| AppError::Config("SSH username not configured".to_string()))?;
+                let key =
+                    key.ok_or_else(|| AppError::Config("SSH key not configured".to_string()))?;
 
-            let address = format!("{host}:{port}");
-            let tcp = std::net::TcpStream::connect(address.clone()).map_err(|e| {
-                AppError::Network(format!("SSH connection to {address} failed: {e}"))
-            })?;
-            let mut session = ssh2::Session::new()
-                .ok_or_else(|| AppError::Network("Failed to create SSH session".to_string()))?;
-            session.set_tcp_stream(tcp);
-            session
-                .handshake()
-                .map_err(|e| AppError::Network(format!("SSH handshake failed: {e}")))?;
-            session
-                .userauth_pubkey_memory(&username, None, &key, passphrase.as_deref())
-                .map_err(|e| AppError::Network(format!("SSH authentication failed: {e}")))?;
+                let address = format!("{host}:{port}");
+                let tcp = std::net::TcpStream::connect(address.clone()).map_err(|e| {
+                    AppError::Network(format!("SSH connection to {address} failed: {e}"))
+                })?;
+                let mut session = ssh2::Session::new()
+                    .ok_or_else(|| AppError::Network("Failed to create SSH session".to_string()))?;
+                session.set_tcp_stream(tcp);
+                session
+                    .handshake()
+                    .map_err(|e| AppError::Network(format!("SSH handshake failed: {e}")))?;
+                session
+                    .userauth_pubkey_memory(&username, None, &key, passphrase.as_deref())
+                    .map_err(|e| AppError::Network(format!("SSH authentication failed: {e}")))?;
 
-            let sftp = session
-                .sftp()
-                .map_err(|e| AppError::Network(format!("SFTP init failed: {e}")))?;
-            match sftp.open(Path::new(&path)) {
-                Ok(mut file) => {
-                    let mut buf = Vec::new();
-                    file.read_to_end(&mut buf)
-                        .map_err(|e| AppError::Network(format!("SFTP read failed: {e}")))?;
-                    Ok(Some(buf))
+                let sftp = session
+                    .sftp()
+                    .map_err(|e| AppError::Network(format!("SFTP init failed: {e}")))?;
+                match sftp.open(Path::new(&path)) {
+                    Ok(mut file) => {
+                        let mut buf = Vec::new();
+                        file.read_to_end(&mut buf)
+                            .map_err(|e| AppError::Network(format!("SFTP read failed: {e}")))?;
+                        Ok(Some(buf))
+                    }
+                    Err(e)
+                        if e.code() == ErrorCode::Session(SSH_NO_SUCH_FILE)
+                            || e.message().contains("No such") =>
+                    {
+                        Ok(None)
+                    }
+                    Err(e) => Err(AppError::Network(format!("SFTP open failed: {e}"))),
                 }
-                Err(e)
-                    if e.code() == ErrorCode::Session(-31) || e.message().contains("No such") =>
-                {
-                    Ok(None)
-                }
-                Err(e) => Err(AppError::Network(format!("SFTP open failed: {e}"))),
-            }
-        })
-        .await
-        .map_err(|e| AppError::Network(format!("SSH task join failed: {e}")))??;
+            })
+            .await
+            .map_err(|e| AppError::Network(format!("SSH task join failed: {e}")))?;
 
-        Ok(result)
+        join_result
     }
 
     async fn push(&self, mode: SyncMode, data: Vec<u8>) -> Result<(), AppError> {
@@ -679,7 +706,7 @@ impl SyncProvider for SshSyncProvider {
         let key = self.private_key.clone();
         let passphrase = self.passphrase.clone();
         let port = self.port;
-        tokio::task::spawn_blocking(move || -> Result<(), AppError> {
+        let join_result = tokio::task::spawn_blocking(move || -> Result<(), AppError> {
             let host =
                 host.ok_or_else(|| AppError::Config("SSH host not configured".to_string()))?;
             let username = username
@@ -713,9 +740,9 @@ impl SyncProvider for SshSyncProvider {
             Ok(())
         })
         .await
-        .map_err(|e| AppError::Network(format!("SSH task join failed: {e}")))??;
+        .map_err(|e| AppError::Network(format!("SSH task join failed: {e}")))?;
 
-        Ok(())
+        join_result
     }
 
     fn is_configured(&self) -> bool {

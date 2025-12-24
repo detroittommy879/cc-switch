@@ -46,8 +46,8 @@ pub use services::{
 pub use settings::{update_settings, AppSettings};
 pub use store::AppState;
 pub use sync::{
-    attach_database, global_manager, init_global_manager, SyncManager, SyncMode, SyncProviderKind,
-    SyncSettings,
+    attach_database, global_manager, init_global_manager, GithubSyncConfig, HttpSyncConfig,
+    SshSyncConfig, SyncManager, SyncMode, SyncProviderKind, SyncSettings,
 };
 use tauri_plugin_deep_link::DeepLinkExt;
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};

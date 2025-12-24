@@ -10,13 +10,18 @@ fn required_env(key: &str) -> Option<String> {
 }
 
 async fn cleanup_remote(repo: &str, branch: &str, path: &str, token: &str) {
-    let url = format!("https://api.github.com/repos/{repo}/contents/{path}?ref={branch}");
+    let content_url = format!("https://api.github.com/repos/{repo}/contents/{path}?ref={branch}");
     let client = reqwest::Client::builder()
         .user_agent("cc-switch-sync-test")
         .build()
-        .unwrap();
+        .expect("failed to build GitHub client");
 
-    let resp = client.get(&url).bearer_auth(token).send().await.ok();
+    let resp = client
+        .get(&content_url)
+        .bearer_auth(token)
+        .send()
+        .await
+        .ok();
     let sha: Option<String> = match resp {
         Some(r) if r.status().is_success() => r
             .json::<serde_json::Value>()
@@ -28,7 +33,7 @@ async fn cleanup_remote(repo: &str, branch: &str, path: &str, token: &str) {
 
     if let Some(sha) = sha {
         let _ = client
-            .delete(url)
+            .delete(&content_url)
             .bearer_auth(token)
             .json(&serde_json::json!({
                 "message": "cleanup test artifact",
