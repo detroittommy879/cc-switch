@@ -44,6 +44,8 @@ pub enum AppError {
     McpValidation(String),
     #[error("{0}")]
     Message(String),
+    #[error("网络错误: {0}")]
+    Network(String),
     #[error("{zh} ({en})")]
     Localized {
         key: &'static str,

@@ -21,6 +21,7 @@ mod proxy;
 mod services;
 mod settings;
 mod store;
+mod sync;
 mod tray;
 mod usage_script;
 
@@ -44,6 +45,10 @@ pub use services::{
 };
 pub use settings::{update_settings, AppSettings};
 pub use store::AppState;
+pub use sync::{
+    attach_database, global_manager, init_global_manager, GithubSyncConfig, HttpSyncConfig,
+    SshSyncConfig, SyncManager, SyncMode, SyncProviderKind, SyncSettings,
+};
 use tauri_plugin_deep_link::DeepLinkExt;
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
@@ -235,6 +240,15 @@ pub fn run() {
             // 预先刷新 Store 覆盖配置，确保 AppState 初始化时可读取到最新路径
             app_store::refresh_app_config_dir_override(app.handle());
 
+            // 初始化同步管理器（可选，默认关闭）
+            let sync_manager = {
+                let settings = crate::settings::get_settings();
+                crate::sync::init_global_manager(settings.sync.clone())
+            };
+            if let Err(e) = tauri::async_runtime::block_on(sync_manager.pull_startup()) {
+                log::warn!("Sync pull failed (skipping, app continues): {e}");
+            }
+
             // 初始化数据库
             let app_config_dir = crate::config::get_app_config_dir();
             let db_path = app_config_dir.join("cc-switch.db");
@@ -281,6 +295,8 @@ pub fn run() {
                     return Err(Box::new(e));
                 }
             };
+
+            crate::sync::attach_database(db.clone());
 
             // 如果有预加载的配置，执行迁移
             if let Some(config) = migration_config {
@@ -810,6 +826,12 @@ pub fn run() {
 /// 确保 Claude Code/Codex/Gemini 的配置不会处于损坏状态。
 /// 使用 stop_with_restore_keep_state 保留 settings 表中的代理状态，下次启动时自动恢复。
 pub async fn cleanup_before_exit(app_handle: &tauri::AppHandle) {
+    if let Some(manager) = crate::sync::global_manager() {
+        if let Err(e) = manager.push_on_shutdown().await {
+            log::warn!("Sync push before exit failed: {e}");
+        }
+    }
+
     if let Some(state) = app_handle.try_state::<store::AppState>() {
         let proxy_service = &state.proxy_service;
 
